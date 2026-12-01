@@ -9,6 +9,8 @@ gate (see the plan's verification section).
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 
 import pytest
 
@@ -317,6 +319,51 @@ async def test_mint_binds_the_email_to_the_token_and_username() -> None:
     assert headers.get("x-auth-request-email") == "u@example.com"
     assert headers.get("x-auth-request-preferred-username") == "1020010"
     assert headers.get("x-auth-request-access-token") == "acc.tok.jwt"
+
+
+def _jwt_shaped(payload: dict) -> str:
+    def segment(part: dict) -> str:
+        return base64.urlsafe_b64encode(json.dumps(part).encode()).rstrip(b"=").decode()
+
+    return f"{segment({'alg': 'RS256'})}.{segment(payload)}.signature"
+
+
+def _jwt_payload(token: str) -> dict:
+    payload = token.split(".")[1]
+    return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+
+
+async def test_mint_username_matches_the_forwarded_access_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Positive control for FOSS-836: the Preferred-Username Outline compares is
+    the forwarded access token's own ``username`` claim."""
+    import httpx
+
+    access_token = _jwt_shaped({"username": "1020010", "token_use": "access"})
+    monkeypatch.delenv("MCP_OAUTH_STORAGE_URL", raising=False)
+    apitoken._memory_cache.clear()
+    monkeypatch.setattr(
+        apitoken, "stored_access_token", lambda: _Tok(_signed_in_claims(username="1020010", access_token=access_token))
+    )
+    monkeypatch.setenv("OUTLINE_INTERNAL_BASE_URL", "http://outline:3000")
+    minted: list[httpx.Request] = []
+
+    def outline(request: httpx.Request) -> httpx.Response:
+        minted.append(request)
+        return httpx.Response(200, json={"data": {"value": "ol_api_minted"}})
+
+    isolated_client = apitoken._isolated_http_client
+    monkeypatch.setattr(
+        apitoken, "_isolated_http_client", lambda _transport=None: isolated_client(httpx.MockTransport(outline))
+    )
+
+    await apitoken.build_outline_client()
+
+    [request] = minted
+    forwarded_token = request.headers["X-Auth-Request-Access-Token"]
+    assert forwarded_token == access_token
+    forwarded_username = request.headers["X-Auth-Request-Preferred-Username"]
+    assert forwarded_username == "1020010"
+    assert forwarded_username == _jwt_payload(forwarded_token)["username"]
 
 
 def test_mint_proof_needs_username_and_access_token() -> None:
