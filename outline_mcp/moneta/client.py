@@ -92,11 +92,12 @@ def upstream_access_token_for(claims: dict[str, Any] | None) -> str | None:
     ``None`` on the non-Cognito path, or when the upstream token response carries
     no ``access_token`` (the resolve path re-reads it live from the stored token
     set every request, so a pre-existing session is not starved). The mint
-    forwards this as ``X-Auth-Request-Access-Token``
-    so Outline's ``fwd:`` corporate-ID gate (``SMB_CORPORATE_ID``) accepts the
-    request — the same header oauth2-proxy sets on the browser path. Only present
-    on the per-request resolve path (see ``cognito._resolve_upstream_claims``),
-    never in the client-facing token.
+    forwards this as ``X-Auth-Request-Access-Token`` so Outline's ``fwd:`` path
+    can verify it and bind the forwarded identity to it (FOSS-836), plus apply
+    its corporate-ID gate when ``SMB_CORPORATE_ID`` is set — the same header
+    oauth2-proxy sets on the browser path. Only present on the per-request
+    resolve path (see ``cognito._resolve_upstream_claims``), never in the
+    client-facing token.
     """
     if not claims:
         return None

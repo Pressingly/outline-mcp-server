@@ -115,12 +115,19 @@ async def test_ignored_headers_with_a_secret_name_the_mismatch(monkeypatch: pyte
     assert SECRET not in str(raised.value)
 
 
-async def test_corporate_gate_refusal_is_named(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_identity_refusal_names_every_cause_and_the_outline_log(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OUTLINE_EDGE_SECRET", SECRET)
     outline = _Recorder(_outline_error(401, "Access denied"))
 
-    with pytest.raises(apitoken.CorporateGateError, match="corporate-ID gate"):
+    with pytest.raises(apitoken.SsoIdentityRefusedError) as raised:
         await apitoken._mint("u@example.com", INTERNAL_URL, PROOF, transport=outline.transport)
+
+    message = str(raised.value)
+    assert message.startswith("Outline refused the SSO identity on the API-key mint")
+    for cause in ("missing", "expired", "MPASS_OIDC_CLIENT_ID", "not from this organisation", "forwarded mPass id"):
+        assert cause in message
+    assert "'mPass proxy login refused' log" in message
+    assert "corporate-ID gate" not in message
 
 
 @pytest.mark.parametrize(

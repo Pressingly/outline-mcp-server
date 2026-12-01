@@ -84,7 +84,7 @@ _locks: dict[str, asyncio.Lock] = {}
 # Outline's messages for a 401 on the fwd: path. The error id is
 # "authentication_required" for all of them, so the message tells them apart.
 _HEADERS_IGNORED_MESSAGE = "authentication required"
-_CORPORATE_GATE_MESSAGE = "access denied"
+_IDENTITY_REFUSED_MESSAGE = "access denied"
 
 
 class EdgeSecretMissingError(OutlineClientError):
@@ -106,11 +106,12 @@ class EdgeSecretRejectedError(OutlineClientError):
         )
 
 
-class CorporateGateError(OutlineClientError):
+class SsoIdentityRefusedError(OutlineClientError):
     def __init__(self) -> None:
         super().__init__(
-            "Outline's corporate-ID gate refused the API-key mint: the forwarded mPass token is missing, "
-            "expired, issued to another client (MPASS_OIDC_CLIENT_ID), or not from this organisation."
+            "Outline refused the SSO identity on the API-key mint: the forwarded mPass token is missing, "
+            "expired, issued to another client (MPASS_OIDC_CLIENT_ID), not from this organisation, or does "
+            "not match the forwarded mPass id. Outline's 'mPass proxy login refused' log names the reason."
         )
 
 
@@ -328,8 +329,8 @@ def _mint_refusal(exc: OutlineError, *, edge_secret_sent: bool) -> OutlineClient
     message = _error_message(exc)
     if message == _HEADERS_IGNORED_MESSAGE:
         return EdgeSecretRejectedError() if edge_secret_sent else EdgeSecretMissingError()
-    if message == _CORPORATE_GATE_MESSAGE:
-        return CorporateGateError()
+    if message == _IDENTITY_REFUSED_MESSAGE:
+        return SsoIdentityRefusedError()
     return None
 
 
@@ -347,7 +348,7 @@ async def _mint(
     the email to a verified token (see :func:`_identity_client`).
 
     Raises :class:`EdgeSecretMissingError`, :class:`EdgeSecretRejectedError`
-    or :class:`CorporateGateError` when Outline's 401 names one of those causes.
+    or :class:`SsoIdentityRefusedError` when Outline's 401 names one of those causes.
     """
     expires_at = (datetime.now(timezone.utc) + timedelta(days=_KEY_TTL_DAYS)).isoformat()
     edge = edge_headers()
@@ -384,7 +385,7 @@ async def _get_or_mint(identity: str, internal_url: str, proof: MintProof | None
     """
     cached = _cache_get(identity)
     if cached:
-        logger.debug("api-key: cache hit for identity=%s", identity)
+        logger.debug("api-key: cache hit")
         return cached
     async with _lock_for(identity):
         cached = _cache_get(identity)  # double-check: another task may have minted
@@ -396,7 +397,7 @@ async def _get_or_mint(identity: str, internal_url: str, proof: MintProof | None
         key = await _mint(identity, internal_url, proof)
         if key:
             _cache_set(identity, key)
-            logger.debug("api-key: minted + cached for identity=%s", identity)
+            logger.debug("api-key: minted + cached")
         return key
 
 
@@ -430,5 +431,5 @@ async def build_outline_client() -> OutlineClient | None:
     if not key:
         raise OutlineClientError("Failed to mint an Outline API key for the SSO user")
 
-    logger.debug("build_outline_client: Cognito path — using minted key for identity=%s", identity)
+    logger.debug("build_outline_client: Cognito path — using minted key")
     return OutlineClient(api_key=key, api_url=url, http_client=steady_state_http_client())
