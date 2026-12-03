@@ -55,7 +55,7 @@ from mcp.server.auth.provider import AuthorizationCode, RefreshToken
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 
 from outline_mcp.moneta import session_log
-from outline_mcp.moneta.bearer import VERIFIED, BearerVerdict, classify, jti_prefix, unclassified
+from outline_mcp.moneta.bearer import VERIFIED, WRONG_TOKEN_USE, BearerVerdict, classify, jti_prefix, unclassified
 
 logger = get_logger(__name__)
 
@@ -92,10 +92,11 @@ SESSION_REFRESH_CLIENT = "MCP session refresh failed (client)"
 SESSION_REFRESH_BACKGROUND = "MCP session refresh failed (background)"
 SESSION_REJECTED = "MCP session rejected (401)"
 SESSION_REFRESH_TOKEN_UNKNOWN = "MCP session refresh token unknown"
-SESSION_BEARER_REJECTED = "MCP session bearer rejected (401)"
+SESSION_BEARER_REJECTED = "MCP session bearer rejected"
 SESSION_ISSUED = "MCP session issued"
 SESSION_ROTATED = "MCP session rotated"
 SESSION_REVOKED = "MCP session token revoked"
+SESSION_REVOKE_FAILED = "MCP session token revoke failed"
 
 # Bounds the extra storage read made only to describe a failure, so a Valkey
 # outage does not double the stall of a request that is already failing.
@@ -140,14 +141,28 @@ def _sealed_claims_in(payload: dict[str, Any]) -> dict[str, Any] | None:
     return claims if isinstance(claims, dict) else None
 
 
+def _bearer_rejection_level(reason: str) -> int:
+    """Only the SDK revocation probe presents a refresh token here, and nothing 401s for it."""
+    return logging.DEBUG if reason == WRONG_TOKEN_USE else logging.INFO
+
+
 def _describe_revoked(token: AccessToken | RefreshToken) -> str:
-    return session_log.render(
-        {
-            "token_use": "refresh" if isinstance(token, RefreshToken) else "access",
+    return session_log.render(_revoked_fields(token))
+
+
+def _describe_revoke_failure(token: AccessToken | RefreshToken, exc: Exception) -> str:
+    return session_log.render({**_revoked_fields(token), "error": type(exc).__name__})
+
+
+def _revoked_fields(token: AccessToken | RefreshToken) -> dict[str, str | None]:
+    """An access token here holds the upstream Cognito token, whose hash joins no FastMCP line."""
+    if isinstance(token, RefreshToken):
+        return {
+            "token_use": "refresh",
             "client_id": token.client_id,
             "token_hash": session_log.fingerprint(token.token),
         }
-    )
+    return {"token_use": "access", "client_id": token.client_id}
 
 
 def _describe_rejected(token_set: UpstreamTokenSet | None, payload: dict[str, Any], reason: str) -> str:
@@ -444,8 +459,12 @@ class OutlineCognitoProvider(AWSCognitoProvider):
 
     async def revoke_token(self, token: AccessToken | RefreshToken) -> None:
         """Log every revocation: a revoked refresh token is otherwise indistinguishable from a lost one."""
-        _warn_session(SESSION_REVOKED, partial(_describe_revoked, token))
-        await super().revoke_token(token)
+        try:
+            await super().revoke_token(token)
+        except Exception as exc:
+            _warn_session(SESSION_REVOKE_FAILED, partial(_describe_revoke_failure, token, exc))
+            raise
+        _log_session(logging.INFO, SESSION_REVOKED, partial(_describe_revoked, token))
 
     def _describe_issued(
         self,
@@ -522,7 +541,7 @@ class OutlineCognitoProvider(AWSCognitoProvider):
         )
 
     async def _log_rejected_session(self, token: str) -> None:
-        """Name why a FastMCP token 401'd.
+        """Name why a FastMCP token was refused.
 
         An expired or forged token is routine (the client refreshes) and is logged at
         INFO with its reason (:mod:`outline_mcp.moneta.bearer`). A token that
@@ -530,7 +549,11 @@ class OutlineCognitoProvider(AWSCognitoProvider):
         """
         bearer = self._classified(token, "access")
         if bearer.reason != VERIFIED:
-            _log_session(logging.INFO, SESSION_BEARER_REJECTED, lambda: session_log.render(bearer.fields()))
+            _log_session(
+                _bearer_rejection_level(bearer.reason),
+                SESSION_BEARER_REJECTED,
+                lambda: session_log.render(bearer.fields()),
+            )
             return
         payload = bearer.claims
         try:

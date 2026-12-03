@@ -28,6 +28,7 @@ VERIFIED = "verified"
 BAD_SIGNATURE_OR_MALFORMED = "bad_signature_or_malformed"
 CLAIMS_REJECTED = "claims_rejected"
 UNCLASSIFIED = "unclassified"
+WRONG_TOKEN_USE = "wrong_token_use"
 
 
 def jti_prefix(claims: dict[str, Any]) -> str | None:
@@ -94,7 +95,7 @@ def _unverified_claims(token: str) -> dict[str, Any]:
 def claim_failure(claims: dict[str, Any], issuer: JWTIssuer, now: float, token_use: str = "access") -> str | None:
     """The first check :meth:`JWTIssuer.verify_token` would fail, in its own order."""
     if claims.get("token_use", "access") != token_use:
-        return "wrong_token_use"
+        return WRONG_TOKEN_USE
     exp = claims.get("exp")
     if isinstance(exp, (int, float)) and exp < now:
         return "expired"

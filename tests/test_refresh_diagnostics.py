@@ -13,9 +13,11 @@ import time
 import httpx
 import jwt
 import pytest
+from fastmcp.server.auth.auth import AccessToken
 from fastmcp.server.auth.jwt_issuer import JWTIssuer
-from fastmcp.server.auth.oauth_proxy.models import JTIMapping
+from fastmcp.server.auth.oauth_proxy.models import ClientCode, JTIMapping
 from fastmcp.server.auth.providers.aws import AWSCognitoProvider
+from mcp.server.auth.provider import AuthorizationCode
 
 from outline_mcp.moneta import bearer, cognito, session_log
 from tests import test_refresh_logging as refresh_logging
@@ -34,6 +36,7 @@ from tests.test_refresh_logging import (
 )
 
 provider = refresh_logging.provider
+REDIRECT_URI = str(_client().redirect_uris[0])
 
 
 @pytest.fixture
@@ -43,9 +46,13 @@ def session_log_lines(caplog: pytest.LogCaptureFixture, monkeypatch: pytest.Monk
     return caplog
 
 
+def _records(caplog: pytest.LogCaptureFixture, prefix: str) -> list[logging.LogRecord]:
+    provider_records = (r for r in caplog.records if r.name == LOGGER_NAME)
+    return [record for record in provider_records if record.getMessage().startswith(prefix)]
+
+
 def _lines(caplog: pytest.LogCaptureFixture, prefix: str) -> list[str]:
-    messages = (r.getMessage() for r in caplog.records if r.name == LOGGER_NAME)
-    return [message for message in messages if message.startswith(prefix)]
+    return [record.getMessage() for record in _records(caplog, prefix)]
 
 
 def _fields(line: str) -> dict[str, str]:
@@ -67,6 +74,41 @@ def _cognito_refresh_response() -> httpx.Response:
     return httpx.Response(200, json=body, request=httpx.Request("POST", TOKEN_ENDPOINT))
 
 
+async def _sign_in(provider) -> dict:
+    """The real authorization-code exchange, with the Cognito tokens the mPass bridge leaves behind."""
+    idp_tokens = _cognito_refresh_response().json()
+    await provider._code_store.put(
+        key="code-1",
+        value=ClientCode(
+            code="code-1",
+            client_id=CLIENT_ID,
+            redirect_uri=REDIRECT_URI,
+            code_challenge=None,
+            code_challenge_method="S256",
+            scopes=["openid"],
+            idp_tokens=idp_tokens,
+            expires_at=time.time() + 300,
+            created_at=time.time(),
+        ),
+        ttl=300,
+    )
+    code = AuthorizationCode(
+        code="code-1",
+        scopes=["openid"],
+        expires_at=time.time() + 300,
+        client_id=CLIENT_ID,
+        code_challenge="unused",
+        redirect_uri=REDIRECT_URI,
+        redirect_uri_provided_explicitly=True,
+    )
+    tokens = await provider.exchange_authorization_code(_client(), code)
+    return tokens.model_dump()
+
+
+def _issuer(**overrides: str) -> JWTIssuer:
+    return JWTIssuer(**{"issuer": "https://a", "audience": "https://a", "signing_key": b"k" * 32, **overrides})
+
+
 def _access_token(provider, jti: str = "jti-access", expires_in: int = 3600) -> str:
     return provider.jwt_issuer.issue_access_token(
         client_id=CLIENT_ID,
@@ -82,6 +124,22 @@ def test_our_token_hash_matches_fastmcps_refresh_store_key():
 
     token = "a.refresh.token"
     assert session_log.fingerprint(token) == _hash_token(token)[:8]
+
+
+@pytest.mark.parametrize(
+    ("signed_by", "reason"),
+    [
+        ({"issuer": "https://other"}, "wrong_issuer"),
+        ({"audience": "https://other"}, "wrong_audience"),
+    ],
+)
+def test_a_correctly_signed_token_for_another_issuer_or_audience_is_named(signed_by, reason):
+    token = _issuer(**signed_by).issue_access_token(client_id="c", scopes=[], jti="other-jti", expires_in=60)
+
+    verdict = bearer.classify(_issuer(), token, time.time())
+
+    assert verdict.reason == reason
+    assert verdict.fields()["access_jti"] == "other-jt"
 
 
 def test_a_correctly_signed_expired_token_is_named_expired():
@@ -109,7 +167,6 @@ def test_an_expired_token_signed_with_another_key_never_has_its_claims_read():
     ("bearer_kind", "reason"),
     [
         ("expired", "expired"),
-        ("refresh", "wrong_token_use"),
         ("foreign", "bad_signature_or_malformed"),
         ("not-a-token", "bad_signature_or_malformed"),
         ("...", "bad_signature_or_malformed"),
@@ -119,7 +176,6 @@ def test_an_expired_token_signed_with_another_key_never_has_its_claims_read():
 async def test_every_bearer_rejection_names_its_reason(provider, session_log_lines, bearer_kind, reason):
     tokens = {
         "expired": _access_token(provider, jti="jti-expired", expires_in=-10),
-        "refresh": _sealed_refresh_jwt(provider),
         "foreign": jwt.encode({"jti": "x", "exp": time.time() + 60}, "k" * 32),
     }
     token = tokens.get(bearer_kind, bearer_kind)
@@ -129,6 +185,18 @@ async def test_every_bearer_rejection_names_its_reason(provider, session_log_lin
     [line] = _lines(session_log_lines, f"{cognito.SESSION_BEARER_REJECTED}: ")
     assert _fields(line)["reason"] == reason
     _assert_no_secrets(session_log_lines, token)
+
+
+async def test_the_revocation_probe_of_a_refresh_token_is_logged_only_at_debug(provider, session_log_lines):
+    refresh_jwt = _sealed_refresh_jwt(provider)
+    session_log_lines.set_level(logging.DEBUG, logger=LOGGER_NAME)
+
+    assert await provider.load_access_token(refresh_jwt) is None
+
+    [record] = _records(session_log_lines, f"{cognito.SESSION_BEARER_REJECTED}: ")
+    assert record.levelno == logging.DEBUG
+    assert _fields(record.getMessage())["reason"] == "wrong_token_use"
+    _assert_no_secrets(session_log_lines, refresh_jwt)
 
 
 async def test_a_classifier_failure_still_answers_401_as_unclassified(provider, session_log_lines, monkeypatch):
@@ -188,6 +256,30 @@ async def test_a_rotation_logs_the_hashes_a_late_predecessor_is_refused_with(pro
     _assert_no_secrets(session_log_lines, predecessor, rotated.access_token, rotated.refresh_token)
 
 
+async def test_issuance_logs_the_refresh_hash_its_rotation_names_as_predecessor(
+    provider, session_log_lines, monkeypatch
+):
+    monkeypatch.setattr(
+        AWSCognitoProvider, "_create_upstream_oauth_client", _upstream_client(_cognito_refresh_response())
+    )
+    signed_in = await _sign_in(provider)
+
+    rotated = await provider.exchange_refresh_token(_client(), _refresh(signed_in["refresh_token"]), ["openid"])
+
+    [issued] = _lines(session_log_lines, f"{cognito.SESSION_ISSUED}: ")
+    [rotation] = _lines(session_log_lines, f"{cognito.SESSION_ROTATED}: ")
+    assert _fields(issued)["refresh"] == session_log.fingerprint(signed_in["refresh_token"])
+    assert _fields(rotation)["predecessor"] == _fields(issued)["refresh"]
+    assert _fields(issued)["access_jti"] == _claims_unverified(signed_in["access_token"])["jti"][:8]
+    _assert_no_secrets(
+        session_log_lines,
+        signed_in["access_token"],
+        signed_in["refresh_token"],
+        rotated.access_token,
+        rotated.refresh_token,
+    )
+
+
 async def test_a_refresh_token_from_another_client_is_named_client_mismatch(provider, session_log_lines):
     other_clients = provider.jwt_issuer.issue_refresh_token(
         client_id="another-client", scopes=["openid"], jti="jti-other", expires_in=3600
@@ -209,12 +301,41 @@ async def test_a_forged_refresh_token_is_reported_without_its_claims(provider, s
     assert _fields(unknown)["refresh_jti"] == "-"
 
 
-async def test_a_revoked_refresh_token_is_logged(provider, session_log_lines):
+async def test_a_revoked_refresh_token_is_logged_at_info_once_revoked(provider, session_log_lines):
     refresh_jwt = _sealed_refresh_jwt(provider)
 
     await provider.revoke_token(_refresh(refresh_jwt))
 
-    [line] = _lines(session_log_lines, f"{cognito.SESSION_REVOKED}: ")
-    assert _fields(line)["token_use"] == "refresh"
-    assert _fields(line)["token_hash"] == session_log.fingerprint(refresh_jwt)
+    [record] = _records(session_log_lines, f"{cognito.SESSION_REVOKED}: ")
+    assert record.levelno == logging.INFO
+    assert _fields(record.getMessage())["token_use"] == "refresh"
+    assert _fields(record.getMessage())["token_hash"] == session_log.fingerprint(refresh_jwt)
     _assert_no_secrets(session_log_lines, refresh_jwt)
+
+
+async def test_a_revoked_access_token_carries_no_hash_of_the_upstream_token(provider, session_log_lines):
+    upstream_access = AccessToken(token="upstream-cognito-access", client_id="cognito-client", scopes=["openid"])
+
+    await provider.revoke_token(upstream_access)
+
+    [line] = _lines(session_log_lines, f"{cognito.SESSION_REVOKED}: ")
+    assert _fields(line) == {"token_use": "access", "client_id": "cognito-client"}
+
+
+async def test_a_failed_revocation_is_logged_as_failed_and_reraised(provider, session_log_lines, monkeypatch):
+    class StoreDown(Exception):
+        pass
+
+    async def refuse(*_args, **_kwargs):
+        raise StoreDown
+
+    refresh_jwt = _sealed_refresh_jwt(provider)
+    monkeypatch.setattr(provider._refresh_token_store, "delete", refuse)
+
+    with pytest.raises(StoreDown):
+        await provider.revoke_token(_refresh(refresh_jwt))
+
+    assert _lines(session_log_lines, f"{cognito.SESSION_REVOKED}: ") == []
+    [line] = _lines(session_log_lines, f"{cognito.SESSION_REVOKE_FAILED}: ")
+    assert _fields(line)["error"] == "StoreDown"
+    assert _fields(line)["token_hash"] == session_log.fingerprint(refresh_jwt)
