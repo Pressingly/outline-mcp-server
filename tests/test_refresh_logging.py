@@ -227,7 +227,7 @@ async def test_rejected_session_lookup_is_bounded(provider, warnings_log, monkey
         await asyncio.sleep(5)
 
     monkeypatch.setattr(cognito, "SESSION_LOOKUP_TIMEOUT_SECONDS", 0.01)
-    monkeypatch.setattr(provider, "_stored_token_set", stalled_store)
+    monkeypatch.setattr(provider, "_stored_session", stalled_store)
     token = provider.jwt_issuer.issue_access_token(
         client_id=CLIENT_ID,
         scopes=["openid"],
@@ -320,7 +320,8 @@ async def test_unknown_refresh_token_names_the_user(provider, warnings_log):
 
     (line,) = _warnings(warnings_log)
     assert line == f"MCP session refresh token unknown: sub={SUB} username={USERNAME} client_id={CLIENT_ID} " + (
-        "session_age=- upstream_token=-"
+        f"session_age=- upstream_token=- token_hash={session_log.fingerprint(refresh_jwt)} reason=not_stored "
+        "refresh_jti=jti-gone issued_ago=0s"
     )
     _assert_no_secrets(warnings_log, refresh_jwt)
 
