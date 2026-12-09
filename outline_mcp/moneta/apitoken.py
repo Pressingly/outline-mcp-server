@@ -48,6 +48,7 @@ from fastmcp.utilities.logging import get_logger
 from outline_mcp.client import OutlineClientError
 from outline_mcp.moneta.client import (
     MintProof,
+    cognito_username_for,
     identity_email_for,
     is_synthetic_identity,
     mint_proof_for,
@@ -440,7 +441,7 @@ async def build_outline_client() -> OutlineClient | None:
     if identity is None:
         return None
 
-    if is_synthetic_identity(identity, _default_email_domain()):
+    if is_synthetic_identity(identity, _default_email_domain(), cognito_username_for(stored.claims)):
         logger.warning("api-key: refused an unverified identity before any Outline call")
         raise UnverifiedIdentityError()
 

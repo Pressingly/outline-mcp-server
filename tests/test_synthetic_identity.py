@@ -76,6 +76,18 @@ def test_real_or_unclassifiable_identities_pass(identity: str, domain: str | Non
     assert not is_synthetic_identity(identity, domain)
 
 
+@pytest.mark.parametrize("identity", [f"{MPASS_ID}@", f"@{DOMAIN}", "@"])
+def test_malformed_addresses_are_refused(identity: str) -> None:
+    assert is_synthetic_identity(identity, DOMAIN)
+    assert is_synthetic_identity(identity, None)
+
+
+def test_the_callers_own_synthetic_address_is_refused_whatever_its_shape() -> None:
+    assert is_synthetic_identity(f"fed_abc@{DOMAIN}", DOMAIN, "fed_ABC")
+    assert not is_synthetic_identity(f"fed_abc@{DOMAIN}", DOMAIN, "someone_else")
+    assert not is_synthetic_identity("fed_abc@example.com", DOMAIN, "fed_abc")
+
+
 def test_a_bare_identity_is_synthetic_without_a_configured_domain() -> None:
     assert is_synthetic_identity(MPASS_ID, None)
     assert is_synthetic_identity(MPASS_ID, "")
@@ -102,6 +114,13 @@ async def test_the_refusal_is_an_outline_client_error(cognito_request) -> None:
     cognito_request(None)
     with pytest.raises(OutlineClientError):
         await apitoken.build_outline_client()
+
+
+async def test_build_refuses_a_non_numeric_username_synthetic_address(cognito_request) -> None:
+    minted = cognito_request(f"fed_abc@{DOMAIN}", username="fed_abc")
+    with pytest.raises(apitoken.UnverifiedIdentityError):
+        await apitoken.build_outline_client()
+    assert minted == []
 
 
 @pytest.mark.parametrize("email", ["alice@example.com", f"alice@{DOMAIN}"])
