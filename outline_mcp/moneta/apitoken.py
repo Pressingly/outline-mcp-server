@@ -46,7 +46,14 @@ from fastmcp.server.auth.jwt_issuer import derive_jwt_key
 from fastmcp.utilities.logging import get_logger
 
 from outline_mcp.client import OutlineClientError
-from outline_mcp.moneta.client import MintProof, identity_email_for, mint_proof_for, stored_access_token
+from outline_mcp.moneta.client import (
+    MintProof,
+    cognito_username_for,
+    identity_email_for,
+    is_synthetic_identity,
+    mint_proof_for,
+    stored_access_token,
+)
 from outline_mcp.moneta.edge import (
     EDGE_SECRET_ENV,
     MIN_EDGE_SECRET_LENGTH,
@@ -122,6 +129,18 @@ class MintProofMissingError(OutlineClientError):
             "no cognito:username, and Outline accepts the SSO identity only when both are forwarded. Sign in "
             "to the MCP connector again."
         )
+
+
+class UnverifiedIdentityError(OutlineClientError):
+    def __init__(self) -> None:
+        super().__init__(
+            "Your account has no verified email address yet. Verify your email in the portal first, "
+            "then reconnect this MCP server."
+        )
+
+
+def _default_email_domain() -> str:
+    return os.getenv("DEFAULT_EMAIL_DOMAIN", "").strip()
 
 
 def _lock_for(identity: str) -> asyncio.Lock:
@@ -409,7 +428,9 @@ async def build_outline_client() -> OutlineClient | None:
     client authenticated with the user's minted ``ol_api_`` key (``Authorization:
     Bearer``) against the internal Outline URL. Fails closed
     (:class:`OutlineClientError`) if the internal URL is unset or minting fails,
-    rather than fall back to a wrong/absent credential.
+    rather than fall back to a wrong/absent credential, and refuses an unverified
+    identity (:class:`UnverifiedIdentityError`) before the key cache is read, so
+    no Outline account is created for it and a key cached earlier is not reused.
     """
     stored = stored_access_token()
     if stored is None:
@@ -419,6 +440,10 @@ async def build_outline_client() -> OutlineClient | None:
     identity = identity_email_for(stored.claims)
     if identity is None:
         return None
+
+    if is_synthetic_identity(identity, _default_email_domain(), cognito_username_for(stored.claims)):
+        logger.warning("api-key: refused an unverified identity before any Outline call")
+        raise UnverifiedIdentityError()
 
     url = internal_api_url()
     if not url:
