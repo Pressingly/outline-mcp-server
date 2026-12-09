@@ -162,3 +162,37 @@ async def test_an_expired_cognito_token_rejection_does_not_print_the_client_id(
     err = stream.getvalue()
     assert "token expired" in err
     assert CLIENT_ID not in err
+
+
+def test_run_configures_redacting_logging_before_building_the_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+    served: dict = {}
+    monkeypatch.setattr(http, "_configure_logging", lambda: calls.append("logging"))
+    monkeypatch.setattr(http, "validate_env", lambda: calls.append("validate"))
+    monkeypatch.setattr(
+        http, "get_cognito_http_mcp", lambda: calls.append("provider") or SimpleNamespace(http_app=lambda **_: None)
+    )
+    monkeypatch.setattr(http, "get_http_mcp", lambda: SimpleNamespace(http_app=lambda **_: None))
+    monkeypatch.setattr(http, "build_app", lambda *_: "app")
+    monkeypatch.setattr(http.uvicorn, "run", lambda app, **kwargs: served.update(kwargs))
+    monkeypatch.setenv("MCP_BASE_URL", "https://mcp.example.test")
+    http.run()
+    assert calls == ["logging", "validate", "provider"]
+    assert served["log_config"] is None
+
+
+def test_a_provider_startup_failure_exits_with_the_ids_redacted(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OIDC_CLIENT_ID", CLIENT_ID)
+    monkeypatch.setenv("COGNITO_USER_POOL_ID", POOL_ID)
+    url = f"https://cognito-idp.ap-southeast-1.amazonaws.com/{POOL_ID}/.well-known/openid-configuration"
+
+    def failing_provider():
+        raise RuntimeError(f"Client error '503' for url '{url}' (client {CLIENT_ID})")
+
+    monkeypatch.setattr(http, "get_cognito_http_mcp", failing_provider)
+    with pytest.raises(SystemExit) as exited:
+        http._oauth_http_app()
+    message = str(exited.value.code)
+    assert "OAuth provider setup failed: RuntimeError" in message
+    assert POOL_ID not in message
+    assert CLIENT_ID not in message

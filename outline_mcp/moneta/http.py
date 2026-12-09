@@ -380,16 +380,28 @@ def build_app(cognito_app: Starlette, header_app: Starlette) -> Starlette:
     return app
 
 
+def _oauth_http_app():
+    """The OAuth app; a startup failure exits with the Cognito ids redacted, since a traceback bypasses logging."""
+    try:
+        return get_cognito_http_mcp().http_app(stateless_http=True)
+    except Exception as error:  # noqa: BLE001 — any discovery or config failure ends startup
+        sys.exit(Redactor.from_env()(f"outline-mcp: OAuth provider setup failed: {type(error).__name__}: {error}"))
+
+
 def run() -> None:
-    """Validate env, build the Starlette app, and serve it with uvicorn."""
+    """Validate env, build the Starlette app, and serve it with uvicorn.
+
+    Logging is configured first so the provider's construction-time lines
+    (OIDC discovery) already go through the redacting formatter.
+    """
+    _configure_logging()
     validate_env()
 
     app = build_app(
-        get_cognito_http_mcp().http_app(stateless_http=True),
+        _oauth_http_app(),
         get_http_mcp().http_app(stateless_http=True),
     )
 
-    _configure_logging()
     port = _resolve_http_port()
     logger.info("Starting Cognito HTTP server on :%d (/mcp, /http/api-key/mcp, GET /healthz)", port)
     logger.info(
@@ -397,4 +409,4 @@ def run() -> None:
         ISSUER_ENV if issuer_mode() else "Cognito",
         os.environ["MCP_BASE_URL"].strip().rstrip("/"),
     )
-    uvicorn.run(app, host="0.0.0.0", port=port, log_level="info", access_log=False)
+    uvicorn.run(app, host="0.0.0.0", port=port, log_level="info", access_log=False, log_config=None)
