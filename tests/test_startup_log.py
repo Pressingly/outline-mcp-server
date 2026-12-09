@@ -1,4 +1,4 @@
-"""FOSS-744: the startup line reports the Cognito pool and client ids as set/unset, never their values."""
+"""FOSS-744: logs report the Cognito pool and client ids as set/unset or a label, never their values."""
 
 from __future__ import annotations
 
@@ -65,3 +65,22 @@ def test_presence_reports_set_or_unset() -> None:
     assert http._presence(CLIENT_ID) == "set"
     assert http._presence("") == "unset"
     assert http._presence(None) == "unset"
+
+
+def test_session_lines_label_the_upstream_client_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    from outline_mcp.moneta import session_log
+
+    monkeypatch.setenv("OIDC_CLIENT_ID", CLIENT_ID)
+    line = session_log.describe_identity({}, client_id=CLIENT_ID, extra={"reason": "x"})
+    assert "client_id=upstream" in line
+    assert CLIENT_ID not in line
+    assert "client_id=dcr-client-1" in session_log.describe_identity({}, client_id="dcr-client-1")
+    assert session_log.loggable_client_id(None) is None
+
+
+def test_without_an_upstream_client_id_nothing_is_relabelled(monkeypatch: pytest.MonkeyPatch) -> None:
+    from outline_mcp.moneta import session_log
+
+    monkeypatch.delenv("OIDC_CLIENT_ID", raising=False)
+    assert session_log.loggable_client_id("") == ""
+    assert session_log.loggable_client_id("dcr-client-1") == "dcr-client-1"

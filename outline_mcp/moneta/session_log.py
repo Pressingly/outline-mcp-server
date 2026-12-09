@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
 from collections.abc import Mapping
 from typing import Any
@@ -106,9 +107,24 @@ def error_fields(exc: BaseException) -> dict[str, Any]:
     }
 
 
+UPSTREAM_CLIENT_LABEL = "upstream"
+
+
+def loggable_client_id(client_id: Any) -> Any:
+    """A DCR client id as is; ``OIDC_CLIENT_ID``, which a client may send without registering, as a label."""
+    upstream_client_id = os.getenv("OIDC_CLIENT_ID", "").strip()
+    return UPSTREAM_CLIENT_LABEL if upstream_client_id and client_id == upstream_client_id else client_id
+
+
 def render(fields: Mapping[str, Any]) -> str:
-    """``key=value`` pairs on one line; missing values print as ``-``, spaced values are quoted."""
-    return " ".join(f"{key}={_render_value(value)}" for key, value in fields.items())
+    """``key=value`` pairs on one line; missing values print as ``-``, spaced values are quoted.
+
+    A ``client_id`` equal to ``OIDC_CLIENT_ID`` prints as ``upstream`` (FOSS-744).
+    """
+    return " ".join(
+        f"{key}={_render_value(loggable_client_id(value) if key == 'client_id' else value)}"
+        for key, value in fields.items()
+    )
 
 
 def describe_failure(
