@@ -73,6 +73,21 @@ def identity_email_for(claims: dict[str, Any] | None) -> str | None:
     return None
 
 
+def is_synthetic_identity(identity: str, default_email_domain: str | None) -> bool:
+    """Whether ``identity`` is a platform user with no verified email address.
+
+    mpass-auth-proxy gives an unverified user ``<mPass id>@<DEFAULT_EMAIL_DOMAIN>``,
+    and Outline appends that domain to a value without ``@``, so both are
+    synthetic. Only an all-digits local part in that domain counts: the domain
+    can also be a real mail domain, and its real mailboxes must keep working.
+    """
+    local, at, domain = identity.strip().rpartition("@")
+    if not at:
+        return True
+    expected_domain = (default_email_domain or "").strip().lower()
+    return bool(expected_domain) and domain.lower() == expected_domain and local.isascii() and local.isdigit()
+
+
 def request_identity() -> str | None:
     """SSO identity of the in-flight request, or ``None`` off the Cognito path.
 
