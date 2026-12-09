@@ -28,6 +28,8 @@ from typing import Any
 import jwt
 from fastmcp.server.auth.oauth_proxy.models import UpstreamTokenSet
 
+from outline_mcp.moneta import redact
+
 UNKNOWN = "-"
 DETAIL_MAX_CHARS = 200
 SECONDS_PER_DAY = 86400
@@ -107,7 +109,7 @@ def error_fields(exc: BaseException) -> dict[str, Any]:
     }
 
 
-UPSTREAM_CLIENT_LABEL = "upstream"
+UPSTREAM_CLIENT_LABEL = redact.UPSTREAM_CLIENT_LABEL
 
 
 def loggable_client_id(client_id: Any) -> Any:

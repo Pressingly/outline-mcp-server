@@ -84,3 +84,81 @@ def test_without_an_upstream_client_id_nothing_is_relabelled(monkeypatch: pytest
     monkeypatch.delenv("OIDC_CLIENT_ID", raising=False)
     assert session_log.loggable_client_id("") == ""
     assert session_log.loggable_client_id("dcr-client-1") == "dcr-client-1"
+
+
+@pytest.fixture
+def configured_fastmcp_logging(monkeypatch: pytest.MonkeyPatch):
+    names = ("fastmcp", "uvicorn", "uvicorn.error")
+    saved = {
+        name: (logging.getLogger(name).handlers[:], logging.getLogger(name).level, logging.getLogger(name).propagate)
+        for name in names
+    }
+    monkeypatch.setenv("OIDC_CLIENT_ID", CLIENT_ID)
+    monkeypatch.setenv("COGNITO_USER_POOL_ID", POOL_ID)
+    http._configure_logging()
+    yield logging.getLogger("fastmcp").handlers[0]
+    for name, (handlers, level, propagate) in saved.items():
+        target = logging.getLogger(name)
+        target.handlers = handlers
+        target.setLevel(level)
+        target.propagate = propagate
+
+
+def test_library_log_lines_are_redacted(configured_fastmcp_logging: logging.Handler) -> None:
+    record = logging.LogRecord(
+        "fastmcp.server.auth.providers.jwt",
+        logging.INFO,
+        __file__,
+        1,
+        "Bearer token rejected for client %s: token expired",
+        (CLIENT_ID,),
+        None,
+    )
+    line = configured_fastmcp_logging.format(record)
+    assert "Bearer token rejected for client upstream: token expired" in line
+    assert CLIENT_ID not in line
+
+
+def test_exception_text_is_redacted(configured_fastmcp_logging: logging.Handler) -> None:
+    config_url = f"https://cognito-idp.ap-southeast-1.amazonaws.com/{POOL_ID}/.well-known/openid-configuration"
+    try:
+        raise RuntimeError(f"unreachable: {config_url}")
+    except RuntimeError:
+        import sys
+
+        record = logging.LogRecord(
+            "fastmcp.server.auth.oidc_proxy",
+            logging.ERROR,
+            __file__,
+            1,
+            "Unable to get OIDC configuration for config url: %s",
+            (config_url,),
+            sys.exc_info(),
+        )
+    line = configured_fastmcp_logging.format(record)
+    assert POOL_ID not in line
+    assert line.count("<pool>") == 2
+
+
+async def test_an_expired_cognito_token_rejection_does_not_print_the_client_id(
+    configured_fastmcp_logging: logging.StreamHandler,
+) -> None:
+    import io
+
+    from fastmcp.server.auth.providers.aws import AWSCognitoTokenVerifier
+    from fastmcp.server.auth.providers.jwt import RSAKeyPair
+
+    keys = RSAKeyPair.generate()
+    verifier = AWSCognitoTokenVerifier(public_key=keys.public_key, algorithm="RS256", audience=CLIENT_ID)
+    token = keys.create_token(
+        subject="sub-1",
+        audience=CLIENT_ID,
+        additional_claims={"client_id": CLIENT_ID, "token_use": "access"},
+        expires_in_seconds=-60,
+    )
+    stream = io.StringIO()
+    configured_fastmcp_logging.setStream(stream)
+    assert await verifier.verify_token(token) is None
+    err = stream.getvalue()
+    assert "token expired" in err
+    assert CLIENT_ID not in err
