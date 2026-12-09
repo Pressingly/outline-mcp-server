@@ -48,6 +48,7 @@ from outline_mcp.moneta.issuer import (
     issuer_mode,
     platform_mode,
 )
+from outline_mcp.moneta.redact import Redactor
 from outline_mcp.moneta.storage import build_oauth_storage
 from outline_mcp.server import INSTRUCTIONS, get_http_mcp
 from outline_mcp.tools import register_tools
@@ -138,6 +139,11 @@ def _client_access_token_ttl() -> int:
     return value
 
 
+def _presence(value: str | None) -> str:
+    """``set`` or ``unset``: how startup logs report an identifier that must not reach them."""
+    return "set" if value else "unset"
+
+
 def get_cognito_http_mcp() -> FastMCP:
     """Build the FastMCP instance whose sole auth layer is the Cognito provider."""
     client_secret = os.getenv("OIDC_CLIENT_SECRET", "")
@@ -181,13 +187,13 @@ def get_cognito_http_mcp() -> FastMCP:
     logger.info(
         "Cognito provider: pool=%s region=%s client_id=%s base_url=%s scopes=%s secret=%s signing_key=%s "
         "storage=%s outline_public=%s outline_internal=%s outline_header=%s",
-        os.environ["COGNITO_USER_POOL_ID"],
+        _presence(os.environ["COGNITO_USER_POOL_ID"]),
         os.environ["COGNITO_AWS_REGION"],
-        os.environ["OIDC_CLIENT_ID"],
+        _presence(os.environ["OIDC_CLIENT_ID"]),
         os.environ["MCP_BASE_URL"],
         _required_scopes(),
-        "set" if client_secret else "unset",
-        "set" if jwt_signing_key else "unset",
+        _presence(client_secret),
+        _presence(jwt_signing_key),
         "valkey" if os.getenv("MCP_OAUTH_STORAGE_URL", "").strip() else "file",
         os.getenv("OUTLINE_API_URL", "<unset>"),
         os.getenv("OUTLINE_INTERNAL_BASE_URL", "<unset>"),
@@ -212,7 +218,7 @@ def _issuer_provider(jwt_signing_key: str | None) -> OutlineIssuerProvider:
         "Issuer provider: issuer=%s client_id=%s base_url=%s storage=%s outline_public=%s outline_internal=%s "
         "outline_header=%s",
         configured_issuer(),
-        os.environ["OIDC_CLIENT_ID"],
+        _presence(os.environ["OIDC_CLIENT_ID"]),
         os.environ["MCP_BASE_URL"],
         "valkey" if os.getenv("MCP_OAUTH_STORAGE_URL", "").strip() else "file",
         os.getenv("OUTLINE_API_URL", "<unset>"),
@@ -236,7 +242,11 @@ def _mcp_with(provider: OutlineCognitoProvider) -> FastMCP:
 
 
 class _JSONFormatter(logging.Formatter):
-    """JSON log formatter (duplicated from upstream __main__ to avoid coupling)."""
+    """JSON log formatter (duplicated from upstream __main__ to avoid coupling), with ids redacted."""
+
+    def __init__(self, redact: Redactor) -> None:
+        super().__init__()
+        self._redact = redact
 
     def format(self, record: logging.LogRecord) -> str:
         log_entry = {
@@ -250,7 +260,7 @@ class _JSONFormatter(logging.Formatter):
                 "type": type(record.exc_info[1]).__name__,
                 "message": str(record.exc_info[1]),
             }
-        return json.dumps(log_entry)
+        return self._redact(json.dumps(log_entry))
 
 
 _VALID_LOG_LEVELS: dict[str, int] = {
@@ -269,12 +279,13 @@ def _resolve_log_level() -> int:
 
 def _configure_logging() -> None:
     level = _resolve_log_level()
+    redact = Redactor.from_env()
     for name in ("fastmcp", "uvicorn", "uvicorn.error"):
         target = logging.getLogger(name)
         for handler in target.handlers[:]:
             target.removeHandler(handler)
         handler = logging.StreamHandler(sys.stderr)
-        handler.setFormatter(_JSONFormatter())
+        handler.setFormatter(_JSONFormatter(redact))
         target.addHandler(handler)
         target.setLevel(level)
         target.propagate = False
@@ -369,16 +380,28 @@ def build_app(cognito_app: Starlette, header_app: Starlette) -> Starlette:
     return app
 
 
+def _oauth_http_app():
+    """The OAuth app; a startup failure exits with the Cognito ids redacted, since a traceback bypasses logging."""
+    try:
+        return get_cognito_http_mcp().http_app(stateless_http=True)
+    except Exception as error:  # noqa: BLE001 — any discovery or config failure ends startup
+        sys.exit(Redactor.from_env()(f"outline-mcp: OAuth provider setup failed: {type(error).__name__}: {error}"))
+
+
 def run() -> None:
-    """Validate env, build the Starlette app, and serve it with uvicorn."""
+    """Validate env, build the Starlette app, and serve it with uvicorn.
+
+    Logging is configured first so the provider's construction-time lines
+    (OIDC discovery) already go through the redacting formatter.
+    """
+    _configure_logging()
     validate_env()
 
     app = build_app(
-        get_cognito_http_mcp().http_app(stateless_http=True),
+        _oauth_http_app(),
         get_http_mcp().http_app(stateless_http=True),
     )
 
-    _configure_logging()
     port = _resolve_http_port()
     logger.info("Starting Cognito HTTP server on :%d (/mcp, /http/api-key/mcp, GET /healthz)", port)
     logger.info(
@@ -386,4 +409,4 @@ def run() -> None:
         ISSUER_ENV if issuer_mode() else "Cognito",
         os.environ["MCP_BASE_URL"].strip().rstrip("/"),
     )
-    uvicorn.run(app, host="0.0.0.0", port=port, log_level="info", access_log=False)
+    uvicorn.run(app, host="0.0.0.0", port=port, log_level="info", access_log=False, log_config=None)
