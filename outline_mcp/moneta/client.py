@@ -73,6 +73,25 @@ def identity_email_for(claims: dict[str, Any] | None) -> str | None:
     return None
 
 
+def is_synthetic_identity(identity: str, default_email_domain: str | None, cognito_username: str | None = None) -> bool:
+    """Whether ``identity`` is a platform user with no verified email address.
+
+    mpass-auth-proxy gives an unverified user ``<cognito:username>@<DEFAULT_EMAIL_DOMAIN>``
+    (the mPass id, all digits), and Outline appends that domain to a value without
+    ``@``, so both are synthetic, as is a malformed address. In that domain only the
+    caller's own username or an all-digits local part counts: the domain can also be
+    a real mail domain, and its real mailboxes must keep working.
+    """
+    local, at, domain = identity.strip().lower().rpartition("@")
+    if not (at and local and domain):
+        return True
+    expected_domain = (default_email_domain or "").strip().lower()
+    if not expected_domain or domain != expected_domain:
+        return False
+    own_synthetic = bool(cognito_username) and local == cognito_username.strip().lower()
+    return own_synthetic or (local.isascii() and local.isdigit())
+
+
 def request_identity() -> str | None:
     """SSO identity of the in-flight request, or ``None`` off the Cognito path.
 
@@ -134,9 +153,13 @@ def _upstream_text(claims: dict[str, Any] | None, key: str) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def cognito_username_for(claims: dict[str, Any] | None) -> str | None:
+    return _upstream_text(claims, COGNITO_USERNAME_CLAIM)
+
+
 def mint_proof_for(claims: dict[str, Any] | None) -> MintProof | None:
     """The username and access token the mint must carry, or ``None`` when either is missing."""
-    username = _upstream_text(claims, COGNITO_USERNAME_CLAIM)
+    username = cognito_username_for(claims)
     access_token = upstream_access_token_for(claims)
     if username is None or access_token is None:
         return None

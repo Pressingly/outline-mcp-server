@@ -31,6 +31,20 @@ documents and collections, comments, attachments, and batch operations.
 | `MCP_ALLOWED_ORIGINS` | http | Comma-separated CORS allow-list (default `*`). |
 | `MCP_LOG_LEVEL` | optional | `DEBUG` / `INFO` / `WARNING` / `ERROR`. |
 
+## Moneta OAuth server (fork)
+
+With `COGNITO_USER_POOL_ID` set, `http` mode runs this server as an MCP OAuth authorization server in front of a
+Cognito pool (`outline_mcp/moneta/http.py`). On Moneta customer clusters (FOSS-891), set `OIDC_ISSUER_URL` instead:
+the same server signs users in through that OIDC issuer (Moneta's central sign-in broker).
+
+| Variable | Purpose |
+|---|---|
+| `OIDC_ISSUER_URL` | The issuer's https origin; discovery and JWKS come from `<issuer>/.well-known/openid-configuration`. Not with `COGNITO_USER_POOL_ID`. |
+| `OIDC_CLIENT_ID` | The issuer's client for this deployment. Upstream access tokens must carry it as `aud`, with `token_use=access`. |
+| `MCP_JWT_SIGNING_KEY` | Required: the server is a public client of the issuer (PKCE, no `OIDC_CLIENT_SECRET`, which is refused). |
+| `DEFAULT_EMAIL_DOMAIN` | Both modes. The platform's synthetic email domain, e.g. `askii.ai`. A sign-in as `<cognito:username>@<domain>` or `<digits-only id>@<domain>`, which has no verified email, is refused before any Outline call, so it never creates an Outline account. A sign-in with no `@`, or a malformed address, is refused whether or not this is set. Leave it unset where the SSO has no synthetic domain. |
+| `MCP_BASE_URL`, `OUTLINE_INTERNAL_BASE_URL`, `MCP_OAUTH_STORAGE_URL`, `MCP_ALLOWED_CLIENT_REDIRECT_URIS` | As in Cognito mode. The issuer must allow `<MCP_BASE_URL>/auth/callback` as a redirect. |
+
 ## Quick start
 
 ```bash
